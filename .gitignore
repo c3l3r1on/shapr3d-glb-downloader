@@ -1,0 +1,7 @@
+*.glb
+*.gltf
+*.bin
+*.stl
+*.obj
+*.3mf
+.DS_Store
