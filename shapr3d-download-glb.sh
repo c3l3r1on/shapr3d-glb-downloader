@@ -5,15 +5,18 @@ usage() {
   cat <<'EOF'
 Usage:
   ./shapr3d-download-glb.sh [--glb] [-o output.glb] SHAPR3D_LINK
+  ./shapr3d-download-glb.sh --stl [-o output.stl] SHAPR3D_LINK
   ./shapr3d-download-glb.sh --shapr [-o output.shapr] [--token TOKEN] SHAPR3D_LINK
 
 Examples:
   ./shapr3d-download-glb.sh 'https://app.shapr3d.com/p/.../v/VIEW_LINK_ID?...'
   ./shapr3d-download-glb.sh -o model.glb 'https://app.shapr3d.com/p/.../v/VIEW_LINK_ID?...'
+  ./shapr3d-download-glb.sh --stl -o model.stl 'https://app.shapr3d.com/p/.../v/VIEW_LINK_ID?...'
   SHAPR3D_BEARER_TOKEN='...' ./shapr3d-download-glb.sh --shapr -o UntitledProject.shapr 'https://app.shapr3d.com/p/PROJECT_ID/v/VIEW_LINK_ID?...'
 
 Notes:
   --glb downloads the public Webviewer mesh export.
+  --stl downloads the public Webviewer mesh export and converts it to STL with assimp.
   --shapr downloads the native .shapr project via /web/projects/{projectId}.
           It requires an authenticated Bearer token from the Shapr3D web app/HAR.
 EOF
@@ -63,7 +66,7 @@ ensure_dependencies() {
   local missing=()
   local cmd
 
-  for cmd in curl sed mktemp dd head tr mv cat uname file; do
+  for cmd in curl sed mktemp dd head tr mv cat uname file grep; do
     have_cmd "$cmd" || missing+=("$cmd")
   done
 
@@ -79,6 +82,57 @@ ensure_dependencies() {
       esac
     done
   fi
+}
+
+ensure_stl_dependencies() {
+  brew_install_if_missing assimp assimp
+}
+
+ensure_gltf_transform_runner() {
+  have_cmd gltf-transform && return 0
+  brew_install_if_missing npx node
+}
+
+decode_draco_glb() {
+  local input_glb="$1"
+  local output_glb="$2"
+
+  ensure_gltf_transform_runner
+
+  if have_cmd gltf-transform; then
+    gltf-transform copy "$input_glb" "$output_glb"
+  else
+    npx -y @gltf-transform/cli copy "$input_glb" "$output_glb"
+  fi
+}
+
+export_stl_from_glb() {
+  local input_glb="$1"
+  local output_stl="$2"
+  local tmp_decoded_glb tmp_err
+
+  tmp_err="$(mktemp -t shapr3d-assimp.XXXXXX.err)"
+  if assimp export "$input_glb" "$output_stl" >"$tmp_err" 2>&1; then
+    rm -f "$tmp_err"
+    return 0
+  fi
+
+  if grep -qi "Draco" "$tmp_err"; then
+    tmp_decoded_glb="$(mktemp -t shapr3d-decoded.XXXXXX.glb)"
+    decode_draco_glb "$input_glb" "$tmp_decoded_glb"
+    rm -f "$output_stl"
+    if assimp export "$tmp_decoded_glb" "$output_stl" >"$tmp_err" 2>&1; then
+      rm -f "$tmp_decoded_glb" "$tmp_err"
+      return 0
+    fi
+    cat "$tmp_err" >&2
+    rm -f "$tmp_decoded_glb" "$tmp_err"
+    return 1
+  fi
+
+  cat "$tmp_err" >&2
+  rm -f "$tmp_err"
+  return 1
 }
 
 uuid_v4() {
@@ -120,6 +174,13 @@ extract_view_link_id() {
     local id="${path#*/v/}"
     id="${id%%/*}"
     [[ -n "$id" ]] && printf '%s\n' "$id" && return 0
+  fi
+
+  if [[ "$path" == */p/* ]]; then
+    local project_id="${path#*/p/}"
+    project_id="${project_id%%/*}"
+    [[ -n "$project_id" ]] || project_id="unknown"
+    die "GLB mode needs /p/<projectId>/v/<viewLinkId>; the provided link only contains /p/<projectId> (${project_id}). Use a published view link with /v/... or run with --shapr for the native project file."
   fi
 
   die "could not find /v/<viewLinkId> in the provided URL"
@@ -168,6 +229,7 @@ extract_shapr_url() {
 download_glb() {
   local input_url="$1"
   local output_arg="$2"
+  local quiet="${3:-0}"
   local view_link_id tracking_id browser_fp_id tmp_json tmp_glb api_url http_code model_url project_id revision_id output magic
 
   view_link_id="$(extract_view_link_id "$input_url")"
@@ -233,6 +295,32 @@ download_glb() {
 
   mv "$tmp_glb" "$output"
   rm -f "$tmp_json"
+  trap - EXIT
+
+  [[ "$quiet" == "1" ]] || echo "Saved: $output"
+}
+
+download_stl() {
+  local input_url="$1"
+  local output_arg="$2"
+  local view_link_id tmp_glb output
+
+  ensure_stl_dependencies
+
+  view_link_id="$(extract_view_link_id "$input_url")"
+  tmp_glb="$(mktemp -t shapr3d-model.XXXXXX.glb)"
+  trap "rm -f '$tmp_glb'" EXIT
+
+  if [[ -n "$output_arg" ]]; then
+    output="$output_arg"
+  else
+    output="shapr3d_${view_link_id}.stl"
+  fi
+
+  download_glb "$input_url" "$tmp_glb" 1
+  trap "rm -f '$tmp_glb'" EXIT
+  export_stl_from_glb "$tmp_glb" "$output"
+  rm -f "$tmp_glb"
   trap - EXIT
 
   echo "Saved: $output"
@@ -334,6 +422,10 @@ while [[ $# -gt 0 ]]; do
       mode="shapr"
       shift
       ;;
+    --stl)
+      mode="stl"
+      shift
+      ;;
     -o|--output)
       [[ $# -ge 2 ]] || die "$1 requires a path"
       output_arg="$2"
@@ -363,6 +455,7 @@ done
 
 case "$mode" in
   glb) download_glb "$input_url" "$output_arg" ;;
+  stl) download_stl "$input_url" "$output_arg" ;;
   shapr) download_shapr "$input_url" "$output_arg" "$token" ;;
   *) die "unknown mode: $mode" ;;
 esac
